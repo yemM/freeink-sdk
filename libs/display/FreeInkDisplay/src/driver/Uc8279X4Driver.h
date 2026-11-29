@@ -83,6 +83,9 @@ class Uc8279X4Driver : public PanelDriver {
   // pending full clear, or a non-byte-aligned x/w).
   void displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y, uint16_t w,
                      uint16_t h, bool turnOff) override;
+  void setTypingMode(bool enabled) override { _typingMode = enabled; }
+  bool settleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                    bool turnOff) override;
   bool supportsAsyncDisplay() const override { return true; }
 
   void requestResync(uint8_t settlePasses) override;
@@ -120,7 +123,9 @@ class Uc8279X4Driver : public PanelDriver {
 
  private:
   void initController(EpdBus& bus);
-  void startBwRefresh(EpdBus& bus, bool fast);
+  // windowFb: the frame whose displayWindow() rows to upload inside partial mode, or nullptr when
+  // displayStart() already streamed the whole plane.
+  void startBwRefresh(EpdBus& bus, bool fast, const uint8_t* windowFb = nullptr);
   // Stream a framebuffer into a RAM plane: 0xFF padding for gates before the
   // visible offset, visible rows in the stock convention (forward order, bytes
   // as-is; FREEINK_UC8279X4_ROWREV/XMIRROR can flip either axis for future
@@ -130,6 +135,13 @@ class Uc8279X4Driver : public PanelDriver {
   // Stream (lhs XOR rhs) into a RAM plane with the same geometry/mirroring as
   // streamPlane (used to build absolute grayscale plane1 = plane0 ^ maskMsb).
   void streamPlaneXor(EpdBus& bus, uint8_t ramCmd, const uint8_t* lhs, const uint8_t* rhs, bool invert = false);
+  // Stream the displayWindow() rows of a framebuffer into a RAM plane; the panel must be in
+  // partial mode with the PTL set to that window. Stock orientation only.
+  void streamWindow(EpdBus& bus, uint8_t ramCmd, const uint8_t* fb);
+  bool windowDiffValid(const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) const;
+  // LUT_VER 0x67 refreshes from OTP only; typing mode needs an external LUT validated on hardware.
+  static bool otpOnlyVariant();
+  static bool typingLutValidated();
   void powerOnIfNeeded(EpdBus& bus, const char* tag);
   // Stock's non-flashing previous->current AA base transition (FUN_4214d4ac /
   // FUN_4214d3a0). DTM1 holds the previous page's B/W base, DTM2 the new one;
@@ -173,6 +185,11 @@ class Uc8279X4Driver : public PanelDriver {
   // Async split state (see Uc8179Driver for the contract).
   bool _pendingRefresh = false;
   bool _pendingTurnOff = false;
+  // The current fast refresh uploads the window rows only (see streamWindow).
+  bool _windowUpload = false;
+  // setTypingMode(), and a settleWindow() refresh in progress: both use the external typing LUT.
+  bool _typingMode = false;
+  bool _settlePass = false;
   bool _pendingPartial = false;
   // Set by displayWindow() for the duration of one refresh; consumed by
   // displayStart() when it builds the PTL (0x90) descriptor.

@@ -743,6 +743,107 @@ static void testDeferredGrayFacadeUsesCurrentDrawFrame() {
   free(driver._grayBase);
 }
 
+// Typing mode swaps the fast window's OTP DU for the short external LUT, a settle pass re-drives
+// unchanged pixels too, and a fast window uploads and re-syncs only its own rows.
+static void testUc8279X4TypingWindow() {
+  Uc8279X4Driver driver;
+  EpdBus bus;
+  driver.begin(bus);
+  const auto shown = frame(5), next = frame(6);
+  driver.display(bus, shown.data(), nullptr, RefreshMode::Full, false);
+  const auto lut = [&bus](uint8_t reg) {
+    Bytes found;
+    for (const auto& w : bus.writes)
+      if (w.command == reg && w.bytes.size() == 49) found = w.bytes;
+    return found;
+  };
+  const auto table = [](uint8_t drive, uint8_t pad) {
+    Bytes t(49, 0);
+    t[0] = 1;
+    t[1] = drive;
+    t[2] = pad;
+    t[5] = 1;
+    t[6] = 1;
+    return t;
+  };
+  const auto planes = [&bus](uint8_t command) {
+    std::vector<Bytes> found;
+    for (const auto& w : bus.writes)
+      if (w.command == command) found.push_back(w.bytes);
+    return found;
+  };
+  const Bytes rows(next.begin() + 40 * 100, next.begin() + 74 * 100);
+
+  // Stock fast window: OTP waveform, window rows only, OLD plane re-synced before partial out.
+  bus.clear();
+  driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
+  assert(lut(0x20).empty());
+  assert(lastRegister(bus, 0x00) == 0x17);
+  assert(planes(0x13) == std::vector<Bytes>{rows} && planes(0x10) == std::vector<Bytes>{rows});
+  size_t old = 0, out = 0;
+  for (size_t i = 0; i < bus.writes.size(); ++i) {
+    if (bus.writes[i].command == 0x10) old = i;
+    if (bus.writes[i].command == 0x92) out = i;
+  }
+  assert(old < out);
+
+  driver.setTypingMode(true);
+  bus.clear();
+  driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
+  assert(lastRegister(bus, 0x00) == 0x37);
+  assert(lut(0x20) == table(2, 0) && lut(0x21) == table(2, 0) && lut(0x24) == table(2, 0));
+  assert(lut(0x22) == table(0x82, 0) && lut(0x23) == table(0x42, 0));
+  assert(planes(0x13) == std::vector<Bytes>{rows});
+
+  bus.clear();
+  assert(driver.settleWindow(bus, next.data(), 0, 40, 800, 34, false));
+  assert(lut(0x20) == table(10, 0) && lut(0x21) == table(0x8a, 0) && lut(0x24) == table(0x4a, 0));
+  assert(lut(0x22) == table(0x8a, 0) && lut(0x23) == table(0x4a, 0));
+  assert(planes(0x13) == std::vector<Bytes>{rows});
+  // The settle is one refresh: the next typing window is short again.
+  bus.clear();
+  driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
+  assert(lut(0x22) == table(0x82, 0));
+
+  // Clean refreshes keep the OTP waveform, and a full fast refresh uploads whole planes.
+  bus.clear();
+  driver.display(bus, next.data(), nullptr, RefreshMode::Half, false);
+  assert(lut(0x20).empty());
+  bus.clear();
+  driver.display(bus, next.data(), nullptr, RefreshMode::Fast, false);
+  assert(lut(0x22) == table(0x82, 0) && planes(0x13).front().size() == 60000);
+
+  // No settle without a baseline or with an unaligned window, and nothing reaches the panel.
+  bus.clear();
+  assert(!driver.settleWindow(bus, next.data(), 4, 40, 800, 34, false));
+  driver.requestResync(0);
+  assert(!driver.settleWindow(bus, next.data(), 0, 40, 800, 34, false));
+  assert(bus.writes.empty());
+
+  // A settle honours turnOff like any refresh.
+  driver.display(bus, next.data(), nullptr, RefreshMode::Full, false);
+  bus.clear();
+  assert(driver.settleWindow(bus, next.data(), 0, 40, 800, 34, true));
+  assert(bus.writes.back().command == 0x02 && !driver._isScreenOn);
+
+  // LUT_VER 0x67 is not validated for external LUTs: OTP waveform, no settle.
+  BoardConfig::ACTIVE.displayControllerVariant = 0x67;
+  bus.clear();
+  driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
+  assert(lut(0x20).empty() && lastRegister(bus, 0x00) == 0x17);
+  bus.clear();
+  assert(!driver.settleWindow(bus, next.data(), 0, 40, 800, 34, false));
+  assert(bus.writes.empty());
+  BoardConfig::ACTIVE.displayControllerVariant = 0x68;
+
+  driver.setTypingMode(false);
+  driver.display(bus, next.data(), nullptr, RefreshMode::Full, false);
+  bus.clear();
+  driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
+  assert(lut(0x20).empty());
+  free(driver._grayBase);
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "metalio") == 0) {
     testMetalio();
@@ -758,6 +859,7 @@ int main(int argc, char** argv) {
   testDeferredGrayFacadeUsesCurrentDrawFrame();
   testUc8179GrayShadeSplit();
   testUc8279X4WaveformSelection();
+  testUc8279X4TypingWindow();
   testDirectSleep<Uc8179Driver>();
   testDirectSleep<Uc8279X4Driver>();
   testUltraChipAbsolute<Uc8179Driver>(true, 0, false);

@@ -896,6 +896,33 @@ void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t 
 #endif
 }
 
+void FreeInkDisplay::setTypingMode(bool enabled) {
+  if (_driver) _driver->setTypingMode(enabled);
+}
+
+bool FreeInkDisplay::settleWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen) {
+  // Inverted output keeps an inverted controller baseline; displayWindow() falls back to a full
+  // refresh there, and a settle has nothing to fall back to.
+  if (!_driver || _inverted || _inversionDirty) return false;
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  cancelGrayscalePass();
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  // The frame buffer holds what the panel shows; the driver re-syncs its baseline from it.
+  if (!_driver->settleWindow(_bus, frameBuffer, x, y, w, h, turnOffScreen)) return false;
+  _shadowValid = false;
+  return true;
+#else
+  // Which buffer holds the displayed frame depends on the last refresh kind.
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
+  (void)turnOffScreen;
+  return false;
+#endif
+}
+
 void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* lut, bool factoryMode) {
 #if defined(SSD1677_PROBE_DEBUG) && SSD1677_PROBE_DEBUG
   Serial.printf("[EPD] displayGrayBuffer\n");

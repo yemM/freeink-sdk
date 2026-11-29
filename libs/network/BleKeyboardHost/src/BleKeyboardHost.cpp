@@ -624,8 +624,10 @@ bool BleKeyboardHost::begin(const char* hostName) {
   // Bonding for HID remotes. Default to Just Works because page-turners commonly
   // have no input/display capability; mandatory MITM makes those devices reject
   // pairing. Firmware that specifically needs host-display keyboard pairing can
-  // opt in with FREEINK_BLE_HID_REQUIRE_MITM=1.
-  NimBLEDevice::setSecurityAuth(/*bonding=*/true, /*mitm=*/FREEINK_BLE_HID_REQUIRE_MITM, /*sc=*/false);
+  // opt in with FREEINK_BLE_HID_REQUIRE_MITM=1. Secure Connections are offered
+  // because ZMK keyboards accept nothing else (BT_SMP_SC_PAIR_ONLY); a peer without
+  // them still falls back to legacy pairing.
+  NimBLEDevice::setSecurityAuth(/*bonding=*/true, /*mitm=*/FREEINK_BLE_HID_REQUIRE_MITM, /*sc=*/true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
   NimBLEDevice::setSecurityPasskey(123456);
   NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC);

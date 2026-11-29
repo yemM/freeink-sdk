@@ -204,6 +204,40 @@ constexpr GrayBank makeQualityBank() {
 
 constexpr GrayBank kQualityBank = makeQualityBank();
 
+// Typing-mode waveform (setTypingMode): a fast refresh driven by a short external LUT instead of
+// the OTP DU (~0.5 s). 2 frames each way is the shortest that still gives full-black text on an
+// X4 Pro UC8279 (1 frame leaves it gray); the ghosting it leaves is cleared by settleWindow(),
+// which re-drives every pixel, unchanged ones included, for kSettleFrames.
+constexpr uint8_t kTypingBlackFrames = 2;
+constexpr uint8_t kTypingWhiteFrames = 2;
+constexpr uint8_t kSettleFrames = 10;
+
+// One phase per table: rail 1 pushes toward white, rail 2 toward black, rail 0 holds; each table is
+// padded with VSS to the longest. With the B/W planes streamed as-is, the plane codes are inverted
+// relative to the register names (found on hardware: both the transition pair and the hold pair
+// are exchanged), so white-to-black is 0x22, black-to-white 0x23, white-hold 0x24 and black-hold
+// 0x21. The gray banks below run on inverted gray planes and use their own assignment.
+void uploadTypingLuts(EpdBus& bus, const bool settle) {
+  const uint8_t black = settle ? kSettleFrames : kTypingBlackFrames;
+  const uint8_t white = settle ? kSettleFrames : kTypingWhiteFrames;
+  const uint8_t total = black > white ? black : white;
+  auto send = [&bus](const uint8_t reg, const uint8_t drive, const uint8_t pad) {
+    uint8_t lut[GRAY_LUT_LEN] = {};
+    lut[0] = 0x01;
+    lut[1] = drive;
+    lut[2] = pad;
+    lut[5] = 0x01;
+    lut[6] = 0x01;
+    bus.cmd(reg);
+    bus.data(lut, GRAY_LUT_LEN);
+  };
+  send(0x20, total, 0);                                                // VCOM: DC
+  send(0x24, settle ? static_cast<uint8_t>(0x40 | total) : total, 0);  // white stays white
+  send(0x23, static_cast<uint8_t>(0x40 | white), total - white);       // black to white
+  send(0x22, static_cast<uint8_t>(0x80 | black), total - black);       // white to black
+  send(0x21, settle ? static_cast<uint8_t>(0x80 | total) : total, 0);  // black stays black
+}
+
 // Register order for the quality bank: 0x22 and 0x23 exchanged relative to
 // table order (inx-pro's empirically found assignment for this panel).
 constexpr uint8_t kQualityLutReg[5] = {0x20, 0x21, 0x23, 0x22, 0x24};
@@ -382,6 +416,14 @@ void Uc8279X4Driver::streamPlaneXor(EpdBus& bus, uint8_t ramCmd, const uint8_t* 
   for (uint16_t y = _cfg.gateOffset + _h; y < _tresH; y++) txn.writeBytes(row, wb);
 }
 
+void Uc8279X4Driver::streamWindow(EpdBus& bus, uint8_t ramCmd, const uint8_t* fb) {
+  bus.cmd(ramCmd);
+  auto txn = bus.beginTxn();
+  const uint8_t* src = fb + static_cast<uint32_t>(_winY) * _wb + _winX / 8;
+  const uint16_t bytes = static_cast<uint16_t>(_winW / 8);
+  for (uint16_t n = 0; n < _winH; n++, src += _wb) txn.writeBytes(src, bytes);
+}
+
 void Uc8279X4Driver::powerOnIfNeeded(EpdBus& bus, const char* tag) {
   if (_isScreenOn) return;  // vendor _powerOn(): no second PON while powered
   bus.cmd(CMD_POWER_ON);
@@ -428,7 +470,9 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
     bus.cmd(CMD_PARTIAL_OUT);
   }
 
-  streamPlane(bus, CMD_DTM2, fb);
+  // A fast window sends only its own rows, from startBwRefresh() inside partial mode.
+  _windowUpload = fast && _winActive && !_redriveAfterGray && !FREEINK_UC8279X4_ROWREV && !FREEINK_UC8279X4_XMIRROR;
+  if (!_windowUpload) streamPlane(bus, CMD_DTM2, fb);
   if (!fast) {
     if (scrub) {
       // Half scrub: OLD = ~target -> every pixel transitions, purging idle charge.
@@ -447,21 +491,31 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
   // post-AA gray residue for this frame.
   _redriveAfterGray = false;
 
-  startBwRefresh(bus, fast);
+  startBwRefresh(bus, fast, _windowUpload ? fb : nullptr);
   _pendingPartial = fast;
   _pendingTurnOff = turnOff;
   _pendingRefresh = true;
   return true;
 }
 
-void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast) {
-  // Built-in refresh setup, byte-for-byte the stock FW trigger order (RE of
+void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast, const uint8_t* windowFb) {
+  // Built-in refresh setup, the stock FW trigger order (RE of
   // Factory.bin FUN_4214d050 partial / FUN_4214cfe8 full): CDI first — stock
   // writes the 1-byte CDI on EVERY refresh, 0x97 full / 0xD7 partial — then
   // CCSET/TSSET (+ PFS/gate-scan on partial), PON, the partial window, and a
   // PSR rewrite between PON and DRF (same latch behavior as the AA path).
+  // Additions: the typing LUT upload after CDI, and a window's rows written
+  // inside partial mode (windowFb).
   bus.cmd(CMD_VCOM_DATA_INTERVAL);
   bus.data(fast ? _cfg.cdiBwFast : _cfg.cdiBwFull);
+  // Typing mode and settle passes replace the OTP DU with the short external LUT.
+  const bool typingLut = fast && (_typingMode || _settlePass) && typingLutValidated();
+  if (typingLut) {
+    bus.cmd(CMD_PANEL_SETTING);
+    bus.data(_cfg.psr0);  // REG=1: external LUT
+    bus.data(_cfg.psr1);
+    uploadTypingLuts(bus, _settlePass);
+  }
   bus.cmd(CMD_CCSET);
   bus.data(_cfg.ccset);  // 0x02
   bus.cmd(CMD_TSSET);
@@ -498,9 +552,11 @@ void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast) {
     bus.data(static_cast<uint8_t>(yEnd >> 8));
     bus.data(static_cast<uint8_t>(yEnd & 0xFF));
     bus.data(0x01);
+    // In partial mode the RAM writes land in the PTL window only.
+    if (windowFb != nullptr) streamWindow(bus, CMD_DTM2, windowFb);
   }
   bus.cmd(CMD_PANEL_SETTING);
-  bus.data(static_cast<uint8_t>(_cfg.psr0 & 0xDF));  // REG cleared -> OTP (0x13)
+  bus.data(typingLut ? _cfg.psr0 : static_cast<uint8_t>(_cfg.psr0 & 0xDF));  // typing: REG=1; else REG cleared -> OTP
   bus.data(_cfg.psr1);
   bus.cmd(CMD_DISPLAY_REFRESH);
   // Confirm the waveform started (BUSY dropped) before returning, so
@@ -512,21 +568,32 @@ void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast) {
   }
 }
 
-// Refresh a single rectangle instead of the whole panel.
-//
-// The heavy cost on this glass is the DRF waveform, which scans gate lines; the
-// two full-plane SPI uploads (DTM2 before, DTM1 after) are unchanged and remain
-// the fixed floor. Narrowing the PTL window narrows the scan.
+// The window is byte-aligned, inside the panel, and the OLD plane is a valid
+// baseline for a differential refresh.
+bool Uc8279X4Driver::windowDiffValid(const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) const {
+  const bool alignable = (x % 8 == 0) && (w % 8 == 0);
+  const bool inBounds = w > 0 && h > 0 && (uint32_t)x + w <= _w && (uint32_t)y + h <= _h;
+  // The first Fast after a gray pass needs display()'s whole-panel re-drive.
+  return fb && alignable && inBounds && _oldPlaneValid && !_needFullClear && !_redriveAfterGray;
+}
+
+// LUT_VER 0x67: stock's panel LUT registry (X4 Pro 260917 build) recognizes the id but carries no
+// external-LUT tables for it and excludes it from the ZHX fallback; that panel refreshes from OTP
+// only, so no external LUT (grayscale or typing) drives it here either.
+bool Uc8279X4Driver::otpOnlyVariant() { return BoardConfig::ACTIVE.displayControllerVariant == 0x67; }
+
+// The typing LUT and its register assignment were validated on one X4 Pro UC8279; other variants
+// except 0x67 use it untested.
+bool Uc8279X4Driver::typingLutValidated() { return !otpOnlyVariant(); }
+
+// Refresh a single rectangle instead of the whole panel: the PTL window narrows
+// the DRF gate scan, and only the window's rows go to DTM2 before and DTM1 after.
 //
 // Any condition that would make a differential DU invalid falls back to the
 // ordinary whole-panel Fast path rather than producing a wrong image.
 void Uc8279X4Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y,
                                    uint16_t w, uint16_t h, bool turnOff) {
-  const bool alignable = (x % 8 == 0) && (w % 8 == 0);
-  const bool inBounds = w > 0 && h > 0 && (uint32_t)x + w <= _w && (uint32_t)y + h <= _h;
-  // The first Fast after a gray pass needs display()'s whole-panel re-drive.
-  const bool diffValid = _oldPlaneValid && !_needFullClear && !_redriveAfterGray;
-  if (!fb || !alignable || !inBounds || !diffValid) {
+  if (!windowDiffValid(fb, x, y, w, h)) {
     display(bus, fb, prev, RefreshMode::Fast, turnOff);
     return;
   }
@@ -537,11 +604,22 @@ void Uc8279X4Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t
   _winW = w;
   _winH = h;
   // displayStart() builds the PTL from the window; displayFinish() rides out the
-  // waveform, issues PTOUT and re-syncs the OLD plane from the full framebuffer,
-  // so the next partial still diffs against a complete baseline.
+  // waveform and re-syncs the window's rows of the OLD plane before PTOUT. The
+  // rest of the OLD plane did not change, so the next partial still diffs
+  // against a complete baseline.
   const bool deferred = displayStart(bus, fb, prev, RefreshMode::Fast, turnOff);
   if (deferred) displayFinish(bus, fb);
   _winActive = false;
+}
+
+bool Uc8279X4Driver::settleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                  bool turnOff) {
+  // Settling re-drives what the panel shows: it needs the window path, never its fallback.
+  if (!typingLutValidated() || !windowDiffValid(fb, x, y, w, h)) return false;
+  _settlePass = true;
+  displayWindow(bus, fb, nullptr, x, y, w, h, turnOff);
+  _settlePass = false;
+  return true;
 }
 
 void Uc8279X4Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
@@ -549,11 +627,18 @@ void Uc8279X4Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
   _pendingRefresh = false;
 
   bus.waitRefreshComplete(" 8279x4_DRF");
-  if (_pendingPartial) bus.cmd(CMD_PARTIAL_OUT);
 
   // Sync the OLD plane (0x10) with the just-displayed frame so the NEXT partial
-  // diffs against it (same ghosting management as the UC8179 sibling).
-  streamPlane(bus, CMD_DTM1, fb);
+  // diffs against it (same ghosting management as the UC8179 sibling). A window
+  // upload re-syncs the window only, still in partial mode: nothing outside it changed.
+  if (_windowUpload) {
+    streamWindow(bus, CMD_DTM1, fb);
+    bus.cmd(CMD_PARTIAL_OUT);
+  } else {
+    if (_pendingPartial) bus.cmd(CMD_PARTIAL_OUT);
+    streamPlane(bus, CMD_DTM1, fb);
+  }
+  _windowUpload = false;
   _oldPlaneValid = true;
   _needFullClear = false;
 
@@ -595,12 +680,9 @@ void Uc8279X4Driver::deepSleep(EpdBus& bus) {
 // conflated them → white-text ghosting). plane0/LSB -> DTM1 (0x10),
 // plane1/MSB -> DTM2 (0x13).
 GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode) const {
-  // LUT_VER 0x67: stock's panel LUT registry (X4 Pro 260917 build) recognizes
-  // the id but carries no external-LUT tables for it and excludes it from the
-  // ZHX fallback — that panel refreshes from OTP only, with no grayscale path.
-  // Report unsupported so callers render B/W instead of driving it with
-  // another vendor's waveform.
-  if (BoardConfig::ACTIVE.displayControllerVariant == 0x67) return {};
+  // No grayscale path on an OTP-only panel: callers render B/W instead of
+  // driving it with another vendor's waveform.
+  if (otpOnlyVariant()) return {};
   if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
     return {GrayscaleEncoding::AbsolutePlanes,
             mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate, false, false, false};
