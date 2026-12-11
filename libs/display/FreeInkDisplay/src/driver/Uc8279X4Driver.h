@@ -83,7 +83,10 @@ class Uc8279X4Driver : public PanelDriver {
   // pending full clear, or a non-byte-aligned x/w).
   void displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y, uint16_t w,
                      uint16_t h, bool turnOff) override;
-  void setTypingMode(bool enabled) override { _typingMode = enabled; }
+  // Typing mode also tracks the pixels that just turned white, which the short waveform leaves
+  // gray: the next typing windows drive them again (see streamTypingOld). It may hold 3
+  // framebuffers of SPIRAM while enabled, and widens windows to the panel width and to the owed rows.
+  void setTypingMode(bool enabled) override;
   bool settleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                     bool turnOff) override;
   bool supportsAsyncDisplay() const override { return true; }
@@ -143,6 +146,20 @@ class Uc8279X4Driver : public PanelDriver {
   static bool otpOnlyVariant();
   static bool typingLutValidated();
   void powerOnIfNeeded(EpdBus& bus, const char* tag);
+  // White repeats (typing mode). True while the shown frame is known for every row.
+  bool repeatsActive() const { return _shown != nullptr && _shownValid; }
+  // While typing mode tracks the shown frame: widens the displayWindow() rectangle to the panel
+  // width, and to the rows that still owe white drive.
+  void coverRepeatRows();
+  // Updates the shown frame and the owed drive for rows [y0, y1) of a refresh that is not a
+  // typing scan: it drives what it shows, so nothing is owed there afterwards.
+  void trackPlainRefresh(const uint8_t* fb, uint16_t y0, uint16_t y1);
+  // Streams the OLD plane rows [y0, y1) of a typing window, in partial mode: the shown frame,
+  // except that a pixel owed white drive is sent black, so the white-going waveform drives it
+  // again. Sends nothing when nothing is owed. Records the pixels this window turns white and
+  // spends one repeat of the others.
+  void streamTypingOld(EpdBus& bus, const uint8_t* fb, uint16_t y0, uint16_t y1);
+  void forgetShown();
   // Stock's non-flashing previous->current AA base transition (FUN_4214d4ac /
   // FUN_4214d3a0). DTM1 holds the previous page's B/W base, DTM2 the new one;
   // the UC8279_aa_prebw_mid settle waveform drives that transition without an OTP
@@ -190,6 +207,17 @@ class Uc8279X4Driver : public PanelDriver {
   // setTypingMode(), and a settleWindow() refresh in progress: both use the external typing LUT.
   bool _typingMode = false;
   bool _settlePass = false;
+  // White repeats, allocated in SPIRAM while typing mode is on: the frame the panel shows and a
+  // 2-bit count per pixel (low and high planes) of the typing scans still owed to a pixel that
+  // turned white. Rows [_repeatTop, _repeatBottom) hold every owed pixel; empty when equal.
+  uint8_t* _shown = nullptr;
+  uint8_t* _repeatLo = nullptr;
+  uint8_t* _repeatHi = nullptr;
+  bool _shownValid = false;
+  uint16_t _repeatTop = 0;
+  uint16_t _repeatBottom = 0;
+  // The current refresh is a typing window that tracks and drives the owed white.
+  bool _repeatScan = false;
   bool _pendingPartial = false;
   // Set by displayWindow() for the duration of one refresh; consumed by
   // displayStart() when it builds the PTL (0x90) descriptor.

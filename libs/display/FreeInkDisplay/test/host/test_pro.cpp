@@ -3,10 +3,12 @@
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
+#include <utility>
 #include <vector>
 // Inspect private state without adding test-only methods to the SDK API.
 #define private public
 #include "FreeInkDisplay.h"
+#include "esp_heap_caps.h"
 #include "src/driver/Ssd1677Driver.h"
 #include "src/driver/Uc8179Driver.h"
 #include "src/driver/Uc8279X4Driver.h"
@@ -844,6 +846,143 @@ static void testUc8279X4TypingWindow() {
   free(driver._grayBase);
 }
 
+// Typing mode drives a pixel that turned white again on the next typing refreshes: the OLD plane
+// sends it black and the window grows to its rows. Unchanged pixels keep their shown value (held).
+static void testUc8279X4WhiteRepeats() {
+  Uc8279X4Driver driver;
+  EpdBus bus;
+  driver.begin(bus);
+  driver.setTypingMode(true);
+  assert(driver._shown != nullptr);
+  const auto oldPlanes = [&bus] {
+    std::vector<Bytes> found;
+    for (const auto& w : bus.writes)
+      if (w.command == 0x10) found.push_back(w.bytes);
+    return found;
+  };
+  const auto ptl = [&bus] {
+    Bytes p;
+    for (const auto& w : bus.writes)
+      if (w.command == 0x90) p = w.bytes;
+    assert(p.size() == 9);
+    return p;
+  };
+  const auto windowRows = [&ptl] {
+    const Bytes p = ptl();
+    return std::make_pair(unsigned(p[4] << 8 | p[5]) - 120, unsigned(p[6] << 8 | p[7]) - 120 + 1);
+  };
+  const auto windowColumns = [&ptl] {
+    const Bytes p = ptl();
+    return std::make_pair(unsigned(p[0] << 8 | p[1]), unsigned(p[2] << 8 | p[3]) + 1);
+  };
+  Bytes page(48000, 0xff);
+  for (unsigned y = 50; y < 60; ++y) page[y * 100 + 10] = 0x00;
+  Bytes erased(48000, 0xff);
+  Bytes typed = erased;
+  typed[200 * 100 + 20] = 0x00;
+
+  // A window before any whole-plane refresh: the shown frame is unknown, nothing is owed.
+  driver.display(bus, page.data(), nullptr, RefreshMode::Full, false);
+  driver.forgetShown();
+  bus.clear();
+  driver.displayWindow(bus, erased.data(), nullptr, 0, 48, 800, 14, false);
+  assert(driver._repeatTop == driver._repeatBottom && oldPlanes().size() == 1);
+
+  // Erasing a glyph: its own refresh drives it from the true OLD plane, and it is owed two more.
+  driver.display(bus, page.data(), nullptr, RefreshMode::Half, false);
+  assert(driver._shownValid);
+  bus.clear();
+  driver.displayWindow(bus, erased.data(), nullptr, 0, 48, 800, 14, false);
+  assert(windowRows() == std::make_pair(48u, 62u) && oldPlanes().size() == 1);
+  assert(driver._repeatTop == 50 && driver._repeatBottom == 60);
+
+  // Typing elsewhere: the window covers the owed rows, sent black in the OLD plane, twice.
+  for (int pass = 0; pass < 2; ++pass) {
+    const Bytes& shownBefore = pass == 0 ? erased : typed;
+    bus.clear();
+    driver.displayWindow(bus, typed.data(), nullptr, 0, 196, 800, 8, false);
+    assert(windowRows() == std::make_pair(50u, 204u));
+    const auto planes = oldPlanes();
+    assert(planes.size() == 2 && planes[0].size() == 154u * 100);
+    for (unsigned y = 50; y < 204; ++y)
+      for (unsigned x = 0; x < 100; ++x) {
+        const uint8_t expected = (y < 60 && x == 10) ? 0x00 : shownBefore[y * 100 + x];
+        assert(planes[0][(y - 50) * 100 + x] == expected);
+      }
+    // The re-sync after the refresh is the true frame.
+    assert(planes[1] == Bytes(typed.begin() + 50 * 100, typed.begin() + 204 * 100));
+  }
+  assert(driver._repeatTop == driver._repeatBottom);
+  bus.clear();
+  driver.displayWindow(bus, typed.data(), nullptr, 0, 196, 800, 8, false);
+  assert(windowRows() == std::make_pair(196u, 204u) && oldPlanes().size() == 1);
+
+  // An owed pixel typed black again owes nothing and takes the plain white-to-black transition.
+  driver.display(bus, page.data(), nullptr, RefreshMode::Half, false);
+  driver.displayWindow(bus, erased.data(), nullptr, 0, 48, 800, 14, false);
+  bus.clear();
+  driver.displayWindow(bus, page.data(), nullptr, 0, 48, 800, 14, false);
+  assert(oldPlanes().size() == 2 && oldPlanes()[0] == Bytes(erased.begin() + 48 * 100, erased.begin() + 62 * 100));
+  assert(driver._repeatTop == driver._repeatBottom);
+
+  // A settle drives every pixel of its rows: nothing stays owed.
+  driver.displayWindow(bus, erased.data(), nullptr, 0, 48, 800, 14, false);
+  assert(driver._repeatTop == 50);
+  assert(driver.settleWindow(bus, erased.data(), 0, 48, 800, 14, false));
+  assert(driver._repeatTop == driver._repeatBottom);
+
+  // A settle refreshes new content too (a scrolled screen): NEW is the frame, the OLD plane keeps
+  // the shown one until the re-sync after the refresh.
+  driver.display(bus, page.data(), nullptr, RefreshMode::Half, false);
+  bus.clear();
+  assert(driver.settleWindow(bus, erased.data(), 0, 0, 800, 480, false));
+  size_t refresh = 0, firstOld = 0;
+  for (size_t i = 0; i < bus.writes.size(); ++i) {
+    if (bus.writes[i].command == 0x12) refresh = i;
+    if (bus.writes[i].command == 0x10 && firstOld == 0) firstOld = i;
+  }
+  assert(refresh != 0 && firstOld > refresh);
+  assert(lastPlane(bus, 0x13) == erased);
+
+  // A whole-panel typing refresh (night mode) carries nothing and forgets what was owed.
+  driver.display(bus, page.data(), nullptr, RefreshMode::Half, false);
+  driver.displayWindow(bus, erased.data(), nullptr, 0, 48, 800, 14, false);
+  assert(driver._repeatTop == 50);
+  bus.clear();
+  driver.display(bus, erased.data(), nullptr, RefreshMode::Fast, false);
+  assert(oldPlanes().size() == 1 && driver._repeatTop == driver._repeatBottom);
+
+  // A narrow window is widened to the panel width: the shown frame is kept by whole rows.
+  bus.clear();
+  driver.displayWindow(bus, typed.data(), nullptr, 200, 196, 200, 8, false);
+  assert(windowColumns() == std::make_pair(0u, 800u) && windowRows() == std::make_pair(196u, 204u));
+
+  // Clean refreshes and grayscale forget the owed pixels; leaving typing mode frees the planes.
+  driver.display(bus, page.data(), nullptr, RefreshMode::Half, false);
+  driver.displayWindow(bus, erased.data(), nullptr, 0, 48, 800, 14, false);
+  driver.display(bus, erased.data(), nullptr, RefreshMode::Half, false);
+  assert(driver._repeatTop == driver._repeatBottom && driver._shownValid);
+  driver.displayWindow(bus, page.data(), nullptr, 0, 48, 800, 14, false);
+  driver.displayWindow(bus, erased.data(), nullptr, 0, 48, 800, 14, false);
+  driver.beginGrayscale(bus, erased.data(), GrayscaleMode::Direct, RefreshMode::Half, false);
+  assert(!driver._shownValid && driver._repeatTop == driver._repeatBottom);
+  driver.setTypingMode(false);
+  assert(driver._shown == nullptr && driver._repeatLo == nullptr);
+
+  // Without the planes typing mode works as before: no window growth, no carried OLD plane.
+  fakeHeapCapsFail = true;
+  driver.setTypingMode(true);
+  fakeHeapCapsFail = false;
+  assert(driver._shown == nullptr && !driver.repeatsActive());
+  driver.display(bus, page.data(), nullptr, RefreshMode::Full, false);
+  driver.displayWindow(bus, erased.data(), nullptr, 0, 48, 800, 14, false);
+  bus.clear();
+  driver.displayWindow(bus, typed.data(), nullptr, 0, 196, 800, 8, false);
+  assert(windowRows() == std::make_pair(196u, 204u) && oldPlanes().size() == 1);
+  driver.setTypingMode(false);
+  free(driver._grayBase);
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "metalio") == 0) {
     testMetalio();
@@ -860,6 +999,7 @@ int main(int argc, char** argv) {
   testUc8179GrayShadeSplit();
   testUc8279X4WaveformSelection();
   testUc8279X4TypingWindow();
+  testUc8279X4WhiteRepeats();
   testDirectSleep<Uc8179Driver>();
   testDirectSleep<Uc8279X4Driver>();
   testUltraChipAbsolute<Uc8179Driver>(true, 0, false);

@@ -908,7 +908,7 @@ bool FreeInkDisplay::settleWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h
   cancelGrayscalePass();
   DisplayPmLock pmLock;
   syncPendingAsync();
-  // The frame buffer holds what the panel shows; the driver re-syncs its baseline from it.
+  // The window is refreshed to the frame buffer, which the driver then takes as its baseline.
   if (!_driver->settleWindow(_bus, frameBuffer, x, y, w, h, turnOffScreen)) return false;
   _shadowValid = false;
   return true;

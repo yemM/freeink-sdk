@@ -279,11 +279,13 @@ class FreeInkDisplay {
 
   // EXPERIMENTAL: Windowed update - display only a rectangular region
   void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
-  // Typing mode: Fast refreshes may use a shorter, ghostier waveform (see PanelDriver).
+  // Typing mode: Fast refreshes may use a shorter, ghostier waveform; the driver may hold extra
+  // memory and widen windows meanwhile (see PanelDriver).
   void setTypingMode(bool enabled);
-  // Clear the ghosting typing mode left in a window, without a flash. Same alignment rules as
-  // displayWindow(). False when nothing was refreshed: no such pass, no valid baseline, inverted
-  // output, or a dual-buffer build.
+  // Refresh a window to the framebuffer without a flash, re-driving every pixel: clears the
+  // ghosting typing mode left, and may bring new content. Same alignment rules as displayWindow().
+  // False when nothing was refreshed: no such pass, no valid baseline, inverted output, or a
+  // dual-buffer build.
   bool settleWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
   void displayGrayBuffer(bool turnOffScreen = false, const unsigned char* lut = nullptr, bool factoryMode = false);
   void displayGrayCalibration(uint16_t customX, uint16_t customY, uint16_t customW, uint16_t customH);

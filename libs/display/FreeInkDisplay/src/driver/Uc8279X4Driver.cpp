@@ -211,6 +211,11 @@ constexpr GrayBank kQualityBank = makeQualityBank();
 constexpr uint8_t kTypingBlackFrames = 2;
 constexpr uint8_t kTypingWhiteFrames = 2;
 constexpr uint8_t kSettleFrames = 10;
+// A pixel that turns white while typing is driven again by this many later typing windows,
+// kTypingWhiteFrames each: the frames of its own refresh leave it gray. A pixel that did not
+// change is never driven, as in the per-pixel drive of InkBoy (kuslota) and PaperBoy (zephray).
+constexpr uint8_t kWhiteRepeats = 2;
+static_assert(kWhiteRepeats >= 1 && kWhiteRepeats <= 3, "the count has two bit planes");
 
 // One phase per table: rail 1 pushes toward white, rail 2 toward black, rail 0 holds; each table is
 // padded with VSS to the longest. With the B/W planes streamed as-is, the plane codes are inverted
@@ -336,6 +341,106 @@ void Uc8279X4Driver::begin(EpdBus& bus) {
   }
   _grayBaseValid = false;
   _absoluteGrayPlanes = false;
+  forgetShown();
+}
+
+void Uc8279X4Driver::setTypingMode(bool enabled) {
+  _typingMode = enabled;
+  const bool repeats = enabled && typingLutValidated() && !FREEINK_UC8279X4_ROWREV && !FREEINK_UC8279X4_XMIRROR;
+  if (repeats && _shown == nullptr) {
+    // One SPIRAM block, 3 framebuffers (144 KB at 800x480), only while typing. Without it,
+    // typing works as before: the settle pass alone clears what turned white.
+    auto* block = static_cast<uint8_t*>(heap_caps_malloc(3 * _bufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (block == nullptr) return;
+    _shown = block;
+    _repeatLo = block + _bufferSize;
+    _repeatHi = block + 2 * _bufferSize;
+    forgetShown();
+  } else if (!repeats && _shown != nullptr) {
+    free(_shown);
+    _shown = _repeatLo = _repeatHi = nullptr;
+    forgetShown();
+  }
+}
+
+void Uc8279X4Driver::forgetShown() {
+  _shownValid = false;
+  if (_repeatLo != nullptr) memset(_repeatLo, 0, 2 * _bufferSize);
+  _repeatTop = _repeatBottom = 0;
+}
+
+void Uc8279X4Driver::coverRepeatRows() {
+  if (_shown == nullptr) return;
+  // The shown frame and the counts are kept by whole rows.
+  _winX = 0;
+  _winW = _w;
+  if (!repeatsActive() || _repeatTop >= _repeatBottom) return;
+  const uint16_t top = _winY < _repeatTop ? _winY : _repeatTop;
+  const uint16_t end = static_cast<uint16_t>(_winY + _winH);
+  const uint16_t bottom = end > _repeatBottom ? end : _repeatBottom;
+  _winY = top;
+  _winH = static_cast<uint16_t>(bottom - top);
+}
+
+void Uc8279X4Driver::trackPlainRefresh(const uint8_t* fb, uint16_t y0, uint16_t y1) {
+  if (_shown == nullptr) return;
+  const size_t from = static_cast<size_t>(y0) * _wb;
+  const size_t bytes = static_cast<size_t>(y1 - y0) * _wb;
+  memcpy(_shown + from, fb + from, bytes);
+  memset(_repeatLo + from, 0, bytes);
+  memset(_repeatHi + from, 0, bytes);
+  if (y0 == 0 && y1 == _h) _shownValid = true;
+  if (y0 <= _repeatTop && y1 >= _repeatBottom) _repeatTop = _repeatBottom = 0;
+}
+
+void Uc8279X4Driver::streamTypingOld(EpdBus& bus, const uint8_t* fb, uint16_t y0, uint16_t y1) {
+  // Nothing owed: the controller's OLD plane already holds the shown frame, only count.
+  const bool send = _repeatTop < _repeatBottom;
+  uint8_t row[128];
+  const uint16_t wb = _wb <= sizeof(row) ? _wb : sizeof(row);
+  uint16_t top = _h;
+  uint16_t bottom = 0;
+  // Builds the OLD row y into `row` and updates its counts.
+  auto plan = [&](uint16_t y) {
+    const size_t at = static_cast<size_t>(y) * _wb;
+    bool owes = false;
+    for (uint16_t i = 0; i < wb; i++) {
+      const uint8_t shown = _shown[at + i];
+      const uint8_t target = fb[at + i];  // 1 = white
+      const uint8_t lo = _repeatLo[at + i];
+      const uint8_t hi = _repeatHi[at + i];
+      // Owed and still white: sent black, so it takes the white-going waveform again.
+      const uint8_t drive = static_cast<uint8_t>((lo | hi) & target);
+      const uint8_t fresh = static_cast<uint8_t>(~shown & target);
+      row[i] = static_cast<uint8_t>(shown & ~drive);
+      // Count down the driven pixels (3 -> 2 -> 1 -> 0), drop what turned black, start the fresh.
+      uint8_t nextLo = static_cast<uint8_t>((lo ^ drive) & target);
+      uint8_t nextHi = static_cast<uint8_t>(hi & ~(drive & ~lo) & target);
+      nextLo = static_cast<uint8_t>((nextLo & ~fresh) | ((kWhiteRepeats & 1) ? fresh : 0));
+      nextHi = static_cast<uint8_t>((nextHi & ~fresh) | ((kWhiteRepeats & 2) ? fresh : 0));
+      _repeatLo[at + i] = nextLo;
+      _repeatHi[at + i] = nextHi;
+      _shown[at + i] = target;
+      owes |= (nextLo | nextHi) != 0;
+    }
+    if (owes) {
+      if (top > y) top = y;
+      bottom = static_cast<uint16_t>(y + 1);
+    }
+  };
+  if (!send) {
+    for (uint16_t y = y0; y < y1; y++) plan(y);
+  } else {
+    bus.cmd(CMD_DTM1);
+    auto txn = bus.beginTxn();
+    for (uint16_t y = y0; y < y1; y++) {
+      plan(y);
+      txn.writeBytes(row, wb);
+    }
+  }
+  // coverRepeatRows() put every owed row inside [y0, y1).
+  _repeatTop = top < bottom ? top : 0;
+  _repeatBottom = top < bottom ? bottom : 0;
 }
 
 void Uc8279X4Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
@@ -472,6 +577,16 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
 
   // A fast window sends only its own rows, from startBwRefresh() inside partial mode.
   _windowUpload = fast && _winActive && !_redriveAfterGray && !FREEINK_UC8279X4_ROWREV && !FREEINK_UC8279X4_XMIRROR;
+  // A typing window also drives the white still owed; any other refresh drives what it shows. A
+  // whole-panel typing refresh (night mode) does not: owed pixels are forgotten there.
+  _repeatScan = _windowUpload && _typingMode && !_settlePass && typingLutValidated() && repeatsActive();
+  if (!_repeatScan) {
+    if (_winActive) {
+      trackPlainRefresh(fb, _winY, static_cast<uint16_t>(_winY + _winH));
+    } else {
+      trackPlainRefresh(fb, 0, _h);
+    }
+  }
   if (!_windowUpload) streamPlane(bus, CMD_DTM2, fb);
   if (!fast) {
     if (scrub) {
@@ -553,7 +668,10 @@ void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast, const uint8_t* windo
     bus.data(static_cast<uint8_t>(yEnd & 0xFF));
     bus.data(0x01);
     // In partial mode the RAM writes land in the PTL window only.
-    if (windowFb != nullptr) streamWindow(bus, CMD_DTM2, windowFb);
+    if (windowFb != nullptr) {
+      if (_repeatScan) streamTypingOld(bus, windowFb, _winY, static_cast<uint16_t>(_winY + _winH));
+      streamWindow(bus, CMD_DTM2, windowFb);
+    }
   }
   bus.cmd(CMD_PANEL_SETTING);
   bus.data(typingLut ? _cfg.psr0 : static_cast<uint8_t>(_cfg.psr0 & 0xDF));  // typing: REG=1; else REG cleared -> OTP
@@ -603,6 +721,7 @@ void Uc8279X4Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t
   _winY = y;
   _winW = w;
   _winH = h;
+  coverRepeatRows();
   // displayStart() builds the PTL from the window; displayFinish() rides out the
   // waveform and re-syncs the window's rows of the OLD plane before PTOUT. The
   // rest of the OLD plane did not change, so the next partial still diffs
@@ -639,6 +758,7 @@ void Uc8279X4Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
     streamPlane(bus, CMD_DTM1, fb);
   }
   _windowUpload = false;
+  _repeatScan = false;
   _oldPlaneValid = true;
   _needFullClear = false;
 
@@ -692,6 +812,7 @@ GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode) 
 
 void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback,
                                     bool turnOff) {
+  forgetShown();
   _grayImagePass = false;
   _absoluteInput = false;
   _directGrayPass = false;
@@ -766,6 +887,7 @@ void Uc8279X4Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
 
 void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut,
                                  bool factoryMode) {
+  forgetShown();
   (void)lut;
 
   // Vendor AA sequence: PSR (REG=1) -> [planes already in RAM via
@@ -839,6 +961,7 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
 
 void Uc8279X4Driver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) {
   if (!fb) return;
+  forgetShown();
   // Match the UC8179 sibling: an explicit Full/Half clean, or a
   // state that can't run the non-flashing transition (first AA page / no valid
   // previous / pending full clear), takes a real B/W activation via display().
@@ -852,6 +975,7 @@ void Uc8279X4Driver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, Refres
 
 void Uc8279X4Driver::transitionGrayscaleBase(EpdBus& bus, const uint8_t* fb, bool turnOff) {
   if (!fb) return;
+  forgetShown();
   // Snapshot the new B/W base for the AA fold that follows.
   _grayBaseValid = false;
   _absoluteGrayPlanes = false;

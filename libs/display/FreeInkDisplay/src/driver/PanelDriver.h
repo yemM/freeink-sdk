@@ -64,12 +64,15 @@ class PanelDriver {
   }
 
   // Interactive typing (a text editor): while enabled, Fast refreshes may use a shorter waveform
-  // that trades some ghosting for latency. Drivers without one ignore it.
+  // that trades some ghosting for latency. Drivers without one ignore it. A driver may also hold
+  // extra memory while enabled and widen a window to rows it still has to re-drive: the
+  // framebuffer outside the window must already match the panel.
   virtual void setTypingMode(bool enabled) { (void)enabled; }
-  // Re-drive every pixel of a window toward what it already shows, without a flash, to clear the
-  // ghosting typing-mode refreshes leave; turnOff as for display(). Returns false when the driver
-  // has no such pass or cannot run it now (no valid baseline, window not aligned or out of bounds);
-  // nothing reaches the panel then.
+  // Refresh a window to the framebuffer with a longer waveform that re-drives every pixel, unchanged
+  // ones included, without a flash: it clears the ghosting typing-mode refreshes leave, and may
+  // also bring new content (a scrolled screen); turnOff as for display(). Returns false when the
+  // driver has no such pass or cannot run it now (no valid baseline, window not aligned or out of
+  // bounds); nothing reaches the panel then.
   virtual bool settleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                             bool turnOff) {
     (void)bus;
