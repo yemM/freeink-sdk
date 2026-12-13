@@ -1,5 +1,7 @@
 #pragma once
 
+#include "X4ProTextAa.h"
+
 // UC8279 panel driver — Xteink X4 Pro production runs that ship an UltraChip
 // UC8279 (800x480) in place of the SSD1677. NOT the X3's UC8279d (792x528,
 // Uc8279Driver) — this variant has its own init (PSR 0x37/0x4D, stock-exact;
@@ -70,8 +72,11 @@ class Uc8279X4Driver : public PanelDriver {
   BusyPolarity busyPolarity() const override { return BusyPolarity::UcIdleHigh; }
   PanelGeometry geometry() const override;
 
+  void setReaderRefresh(bool reading) override { _readerRefresh = reading; }
   void begin(EpdBus& bus) override;
   void deepSleep(EpdBus& bus) override;
+  void refreshVcom(EpdBus& bus) override;
+  void imageGrayLevels(uint8_t levels[4]) const override;
 
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
   bool displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
@@ -90,6 +95,7 @@ class Uc8279X4Driver : public PanelDriver {
   bool settleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                     bool turnOff) override;
   bool supportsAsyncDisplay() const override { return true; }
+  bool grayRefreshInFlight() const override { return _pendingText; }
 
   void requestResync(uint8_t settlePasses) override;
   void skipInitialResync() override;
@@ -114,6 +120,8 @@ class Uc8279X4Driver : public PanelDriver {
   void beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback, bool turnOff) override;
   void copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) override;
   void copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) override;
+  void writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, const uint8_t* rows,
+                                uint16_t yStart, uint16_t numRows) override;
   void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) override;
   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
   // Base frame for a grayscale overlay. The periodic clean the reader asks for
@@ -125,6 +133,22 @@ class Uc8279X4Driver : public PanelDriver {
   void displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) override;
 
  private:
+  X4ProTextAa _textAa;
+  bool _readerRefresh = false;
+  // X4 Pro / X4C: registers, VCOM and one-pass text policy of stock firmware
+  // 26120701 (same as the UC8179 driver).
+  bool _s3Stock = false;
+  // VCOM_DC (0x82) holds the default 0x14 written at power-on; a refresh that
+  // writes its own value clears this so the next refresh restores it.
+  bool _vcomDefault = false;
+  // The panel's VCOM_DC, measured at the first power-on (X4 Pro / X4C).
+  uint8_t _vcomDc = 0x14;
+  TextPagePolicy _textPolicy;
+  uint8_t psr1() const { return _s3Stock ? 0x48 : _cfg.psr1; }
+  uint8_t pfs() const { return _s3Stock ? 0x00 : _cfg.pfs; }
+  uint8_t pll() const { return _s3Stock ? 0x09 : _cfg.pll; }
+  void displayTextPage(EpdBus& bus, bool turnOff);
+  void finishTextPage(EpdBus& bus);
   void initController(EpdBus& bus);
   // windowFb: the frame whose displayWindow() rows to upload inside partial mode, or nullptr when
   // displayStart() already streamed the whole plane.
@@ -142,10 +166,11 @@ class Uc8279X4Driver : public PanelDriver {
   // partial mode with the PTL set to that window. Stock orientation only.
   void streamWindow(EpdBus& bus, uint8_t ramCmd, const uint8_t* fb);
   bool windowDiffValid(const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) const;
-  // LUT_VER 0x67 refreshes from OTP only; typing mode needs an external LUT validated on hardware.
-  static bool otpOnlyVariant();
+  // Typing mode needs an external LUT validated on hardware.
   static bool typingLutValidated();
-  void powerOnIfNeeded(EpdBus& bus, const char* tag);
+  // PON if the panel is off, then the default VCOM_DC if it was overridden,
+  // unless this refresh brings its own (keepVcom).
+  void powerOnIfNeeded(EpdBus& bus, const char* tag, bool keepVcom = false);
   // White repeats (typing mode). True while the shown frame is known for every row.
   bool repeatsActive() const { return _shown != nullptr && _shownValid; }
   // While typing mode tracks the shown frame: widens the displayWindow() rectangle to the panel
@@ -201,6 +226,7 @@ class Uc8279X4Driver : public PanelDriver {
   bool _redriveAfterGray = false;
   // Async split state (see Uc8179Driver for the contract).
   bool _pendingRefresh = false;
+  bool _pendingText = false;  // one-pass text waveform started, not yet waited out
   bool _pendingTurnOff = false;
   // The current fast refresh uploads the window rows only (see streamWindow).
   bool _windowUpload = false;
