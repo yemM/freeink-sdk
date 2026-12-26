@@ -650,8 +650,8 @@ void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast, const uint8_t* windo
   // writes the 1-byte CDI on EVERY refresh, 0x97 full / 0xD7 partial — then
   // CCSET/TSSET (+ PFS/gate-scan on partial), PON, the partial window, and a
   // PSR rewrite between PON and DRF (same latch behavior as the AA path).
-  // Additions: the typing LUT upload after CDI, and a window's rows written
-  // inside partial mode (windowFb).
+  // Additions: the typing LUT upload after CDI, PT_SCAN 0 with that LUT, and a
+  // window's rows written inside partial mode (windowFb).
   bus.cmd(CMD_VCOM_DATA_INTERVAL);
   bus.data(fast ? _cfg.cdiBwFast : _cfg.cdiBwFull);
   // Typing mode and settle passes replace the OTP DU with the short external LUT.
@@ -697,7 +697,9 @@ void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast, const uint8_t* windo
     bus.data(static_cast<uint8_t>(yStart & 0xFF));
     bus.data(static_cast<uint8_t>(yEnd >> 8));
     bus.data(static_cast<uint8_t>(yEnd & 0xFF));
-    bus.data(0x01);
+    // PT_SCAN. With the typing LUT, 1 (stock) grays the rows below the window a little more on
+    // every key; 0 does not. Found by test on one panel, no datasheet reference.
+    bus.data(typingLut ? 0x00 : 0x01);
     // In partial mode the RAM writes land in the PTL window only.
     if (windowFb != nullptr) {
       if (_repeatScan) streamTypingOld(bus, windowFb, _winY, static_cast<uint16_t>(_winY + _winH));

@@ -930,12 +930,19 @@ static void testUc8279X4TypingWindow() {
     return found;
   };
   const Bytes rows(next.begin() + 40 * 100, next.begin() + 74 * 100);
+  // PT_SCAN, the last byte of the partial window command.
+  const auto ptScan = [&bus] {
+    int scan = -1;
+    for (const auto& w : bus.writes)
+      if (w.command == 0x90 && w.bytes.size() == 9) scan = w.bytes[8];
+    return scan;
+  };
 
   // Stock fast window: OTP waveform, window rows only, OLD plane re-synced before partial out.
   bus.clear();
   driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
   assert(lut(0x20).empty());
-  assert(lastRegister(bus, 0x00) == 0x17);
+  assert(lastRegister(bus, 0x00) == 0x17 && ptScan() == 1);
   assert(planes(0x13) == std::vector<Bytes>{rows} && planes(0x10) == std::vector<Bytes>{rows});
   size_t old = 0, out = 0;
   for (size_t i = 0; i < bus.writes.size(); ++i) {
@@ -947,7 +954,8 @@ static void testUc8279X4TypingWindow() {
   driver.setTypingMode(true);
   bus.clear();
   driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
-  assert(lastRegister(bus, 0x00) == 0x37);
+  // The typing waveform scans the window's gates only.
+  assert(lastRegister(bus, 0x00) == 0x37 && ptScan() == 0);
   assert(lut(0x20) == table(2, 0) && lut(0x21) == table(2, 0) && lut(0x24) == table(2, 0));
   assert(lut(0x22) == table(0x82, 0) && lut(0x23) == table(0x42, 0));
   assert(planes(0x13) == std::vector<Bytes>{rows});
@@ -956,7 +964,7 @@ static void testUc8279X4TypingWindow() {
   assert(driver.settleWindow(bus, next.data(), 0, 40, 800, 34, false));
   assert(lut(0x20) == table(10, 0) && lut(0x21) == table(0x8a, 0) && lut(0x24) == table(0x4a, 0));
   assert(lut(0x22) == table(0x8a, 0) && lut(0x23) == table(0x4a, 0));
-  assert(planes(0x13) == std::vector<Bytes>{rows});
+  assert(planes(0x13) == std::vector<Bytes>{rows} && ptScan() == 0);
   // The settle is one refresh: the next typing window is short again.
   bus.clear();
   driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
@@ -987,7 +995,7 @@ static void testUc8279X4TypingWindow() {
   BoardConfig::ACTIVE.displayControllerVariant = 0x67;
   bus.clear();
   driver.displayWindow(bus, next.data(), nullptr, 0, 40, 800, 34, false);
-  assert(lut(0x20).empty() && lastRegister(bus, 0x00) == 0x17);
+  assert(lut(0x20).empty() && lastRegister(bus, 0x00) == 0x17 && ptScan() == 1);
   bus.clear();
   assert(!driver.settleWindow(bus, next.data(), 0, 40, 800, 34, false));
   assert(bus.writes.empty());
